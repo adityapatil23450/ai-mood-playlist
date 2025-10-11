@@ -72,23 +72,42 @@ Return only the song list, one song per line, no additional text or numbering.`
 
     const result = await model.generateContent(prompt)
     const response = result.response.text().trim()
-    const songLines = response.split('\n').filter(line => line.trim() && line.includes('–'))
-    
-    const songs = songLines.map(line => {
-      const parts = line.trim().split('–')
-      if (parts.length >= 2) {
-        const title = parts[0].trim()
-        const artist = parts[1].trim()
-        return {
-          title: `${title} – ${artist}`,
-          link: generateYouTubeLink(title, artist)
+    // Split lines, strip bullets/numbering, and accept common separators
+    const rawLines = response.split('\n')
+      .map(l => l.trim())
+      .filter(l => !!l && !/^```/.test(l))
+      .map(l => l.replace(/^([\-\*•]\s+|\d+\.|\d+\)\s+)/, '').trim())
+
+    const songs = []
+    for (const line of rawLines) {
+      // Try separators: en dash, em dash, hyphen
+      let title = ''
+      let artist = ''
+      const dashSplit = line.split(/\s*[\u2013\u2014\-]\s+/) // – or — or -
+      if (dashSplit.length >= 2) {
+        title = dashSplit[0].trim()
+        artist = dashSplit.slice(1).join(' - ').trim()
+      } else if (/\s+by\s+/i.test(line)) {
+        const bySplit = line.split(/\s+by\s+/i)
+        if (bySplit.length >= 2) {
+          title = bySplit[0].trim()
+          artist = bySplit.slice(1).join(' by ').trim()
         }
+      } else {
+        // As a last resort, treat the whole line as title
+        title = line.trim()
+        artist = ''
       }
-      return {
-        title: line.trim(),
-        link: generateYouTubeLink(line.trim(), "")
-      }
-    })
+
+      // Clean parentheses-only annotations from title end
+      title = title.replace(/\s*\((feat\.|ft\.|remix|live|version|official|audio|video)[^)]*\)\s*$/i, '').trim()
+      // Build entry
+      songs.push({
+        title: artist ? `${title} – ${artist}` : title,
+        link: generateYouTubeLink(title, artist)
+      })
+      if (songs.length >= 10) break
+    }
 
     return songs.length > 0 ? songs : null
   } catch (error) {
@@ -114,8 +133,12 @@ app.get("/playlist-ai", async (req, res) => {
 
     // Try to generate AI playlist first
     let songs = null
+    let usedAI = false
     if (process.env.GOOGLE_API_KEY && process.env.GOOGLE_API_KEY !== 'your_gemini_api_key_here') {
       songs = await generateAIPlaylist(mood)
+      if (songs && songs.length) {
+        usedAI = true
+      }
     }
 
     // Fallback to predefined playlists if AI fails or no API key
@@ -128,7 +151,7 @@ app.get("/playlist-ai", async (req, res) => {
     res.json({
       mood: mood,
       songs: songs,
-      aiGenerated: !!songs && process.env.GOOGLE_API_KEY !== 'your_gemini_api_key_here'
+      aiGenerated: usedAI
     })
 
   } catch (error) {
