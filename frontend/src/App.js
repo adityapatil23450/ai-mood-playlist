@@ -9,13 +9,15 @@ export default function App() {
   const [error, setError] = useState("");
   // backend sends a flag so we can show if the list was AI-generated or a fallback
   const [aiGenerated, setAiGenerated] = useState(false);
+  // Allow overriding API base for production where CRA proxy isn't available
+  const API_BASE = process.env.REACT_APP_API_BASE || "";
   const moods = ["happy", "sad", "chill", "workout", "romantic", "party", "focus"];
   async function fetchPlaylist(selectedMood) {
     try {
       setError("");
       setSongs([]);
       setLoading(true);
-      const res = await fetch(`/playlist-ai?prompt=${selectedMood}`);
+      const res = await fetch(`${API_BASE}/playlist-ai?prompt=${encodeURIComponent(selectedMood)}`);
       if (!res.ok) throw new Error("Failed to fetch playlist");
       const data = await res.json();
       setSongs(data.songs);
@@ -71,16 +73,7 @@ export default function App() {
         </div>
       </form>
 
-      {/* small status line to show which mood is active and if AI was used */}
-      {mood && (
-        <p className="mb-3 text-sm opacity-90">
-          Showing playlist for <span className="font-semibold">"{mood}"</span>
-          {" "}
-          <span className={`ml-2 inline-block px-2 py-0.5 rounded text-xs ${aiGenerated ? "bg-green-200 text-green-900" : "bg-yellow-200 text-yellow-900"}`}>
-            {aiGenerated ? "AI" : "fallback"}
-          </span>
-        </p>
-      )}
+      {/* removed status badge */}
       {loading && <p className="text-lg">Loading...</p>}
       {error && <p className="text-red-200">{error}</p>}
       <div className="grid gap-4 max-w-lg w-full">

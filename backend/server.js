@@ -2,6 +2,7 @@ import express from "express"
 import cors from "cors"
 import dotenv from "dotenv"
 import { GoogleGenerativeAI } from "@google/generative-ai"
+import nodeFetch from "node-fetch"
 
 // Load environment variables
 dotenv.config()
@@ -14,6 +15,16 @@ app.use(express.json())
 const genAI = process.env.GOOGLE_API_KEY
   ? new GoogleGenerativeAI(process.env.GOOGLE_API_KEY)
   : null
+
+// Optional AI control and tuning
+const AI_ENABLED = process.env.AI_ENABLED ? process.env.AI_ENABLED === 'true' : true
+const CACHE_TTL_MS = Number(process.env.AI_CACHE_TTL_MS || 10 * 60 * 1000) // 10 minutes default
+const AI_COOLDOWN_MS = Number(process.env.AI_COOLDOWN_MS || 60 * 1000) // 1 minute after 429
+let aiCooldownUntil = 0
+
+// Simple in-memory cache of AI results per mood
+// Map<moodLower, { ts: number, songs: Array }>
+const aiCache = new Map()
 
 // Fallback playlists in case AI fails
 const fallbackPlaylists = {
@@ -57,6 +68,34 @@ const fallbackPlaylists = {
 function generateYouTubeLink(songTitle, artist) {
   const searchQuery = encodeURIComponent(`${songTitle} ${artist}`)
   return `https://www.youtube.com/results?search_query=${searchQuery}`
+}
+
+// Non-AI generator using iTunes Search API (no key required)
+async function generateNonAIPlaylist(mood) {
+  try {
+    const _fetch = typeof fetch === 'function' ? fetch : nodeFetch
+    const term = encodeURIComponent(`${mood} music`)
+    const url = `https://itunes.apple.com/search?term=${term}&entity=song&limit=12`
+    const res = await _fetch(url, { headers: { 'Accept': 'application/json' } })
+    if (!res.ok) throw new Error(`iTunes API ${res.status}`)
+    const data = await res.json()
+    const results = Array.isArray(data.results) ? data.results : []
+    const songs = []
+    for (const it of results) {
+      const title = (it.trackName || '').trim()
+      const artist = (it.artistName || '').trim()
+      if (!title) continue
+      songs.push({
+        title: artist ? `${title} – ${artist}` : title,
+        link: generateYouTubeLink(title, artist)
+      })
+      if (songs.length >= 10) break
+    }
+    return songs.length ? songs : null
+  } catch (e) {
+    console.warn('Non-AI generator failed:', e?.message || e)
+    return null
+  }
 }
 
 // Function to generate AI-powered playlist via Gemini
@@ -112,6 +151,12 @@ Return only the song list, one song per line, no additional text or numbering.`
     return songs.length > 0 ? songs : null
   } catch (error) {
     console.error('Gemini API Error:', error)
+    // Basic cooldown on rate-limit to avoid hammering
+    const status = error?.status || error?.code || 0
+    if (status === 429) {
+      aiCooldownUntil = Date.now() + AI_COOLDOWN_MS
+      console.warn(`AI rate limited. Cooling down until ${new Date(aiCooldownUntil).toISOString()}`)
+    }
     return null
   }
 }
@@ -131,20 +176,43 @@ app.get("/playlist-ai", async (req, res) => {
 
     console.log(`Generating playlist for mood: "${mood}"`)
 
-    // Try to generate AI playlist first
+    // Try to serve from cache first
     let songs = null
     let usedAI = false
-    if (process.env.GOOGLE_API_KEY && process.env.GOOGLE_API_KEY !== 'your_gemini_api_key_here') {
-      songs = await generateAIPlaylist(mood)
-      if (songs && songs.length) {
-        usedAI = true
+    const moodLower = mood.toLowerCase()
+    const cached = aiCache.get(moodLower)
+    if (cached && (Date.now() - cached.ts) < CACHE_TTL_MS) {
+      songs = cached.songs
+      usedAI = true
+      console.log('Serving playlist from AI cache')
+    }
+
+    // If not cached, try to generate via AI (if enabled and not cooling down)
+    if (!songs && AI_ENABLED && process.env.GOOGLE_API_KEY && process.env.GOOGLE_API_KEY !== 'your_gemini_api_key_here') {
+      if (Date.now() >= aiCooldownUntil) {
+        songs = await generateAIPlaylist(mood)
+        if (songs && songs.length) {
+          usedAI = true
+          aiCache.set(moodLower, { ts: Date.now(), songs })
+        }
+      } else {
+        console.warn('Skipping AI call due to cooldown window')
       }
     }
 
-    // Fallback to predefined playlists if AI fails or no API key
+    // If AI not available, try non-AI generator (no key)
+    if (!songs) {
+      const nonAI = await generateNonAIPlaylist(mood)
+      if (nonAI && nonAI.length) {
+        songs = nonAI
+        usedAI = false
+        console.log('Using non-AI generated playlist (iTunes)')
+      }
+    }
+
+    // Fallback to predefined playlists if everything else fails
     if (!songs) {
       console.log('Using fallback playlist')
-      const moodLower = mood.toLowerCase()
       songs = fallbackPlaylists[moodLower] || fallbackPlaylists.chill
     }
 
@@ -168,7 +236,9 @@ app.get("/playlist-ai", async (req, res) => {
 app.get("/health", (req, res) => {
   res.json({ 
     status: "OK", 
-    aiEnabled: !!(process.env.GOOGLE_API_KEY && process.env.GOOGLE_API_KEY !== 'your_gemini_api_key_here')
+    aiEnabled: !!(AI_ENABLED && process.env.GOOGLE_API_KEY && process.env.GOOGLE_API_KEY !== 'your_gemini_api_key_here'),
+    aiCoolingDown: Date.now() < aiCooldownUntil,
+    cacheTTLms: CACHE_TTL_MS
   })
 })
 const PORT = process.env.PORT || 5000
